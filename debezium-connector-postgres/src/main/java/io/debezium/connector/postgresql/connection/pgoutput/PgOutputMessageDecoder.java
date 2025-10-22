@@ -29,6 +29,7 @@ import org.postgresql.replication.fluent.logical.ChainedLogicalStreamBuilder;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.debezium.DebeziumException;
 import io.debezium.connector.postgresql.PostgresStreamingChangeEventSource.PgConnectionSupplier;
 import io.debezium.connector.postgresql.PostgresType;
 import io.debezium.connector.postgresql.TypeRegistry;
@@ -47,6 +48,7 @@ import io.debezium.connector.postgresql.connection.TransactionMessage;
 import io.debezium.connector.postgresql.connection.WalPositionLocator;
 import io.debezium.data.Envelope;
 import io.debezium.relational.ColumnEditor;
+import io.debezium.schema.SchemaChangeEvent;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.util.HexConverter;
@@ -198,7 +200,32 @@ public class PgOutputMessageDecoder extends AbstractMessageDecoder {
                 handleCommitMessage(buffer, processor);
                 break;
             case RELATION:
-                handleRelationMessage(buffer, typeRegistry);
+                var table = handleRelationMessage(buffer, typeRegistry);
+                var dispatcher = processor.getEventDispatcher();
+                var partition = processor.getPartition();
+                var offsetContext = processor.getOffsetContext();
+                var databaseName = offsetContext.getSourceInfo().getString("db");
+                if (processor.includeSchemaChange()) {
+                    SchemaChangeEvent schemaChangeEvent =
+                            SchemaChangeEvent.ofAlter(
+                                    partition,
+                                    offsetContext,
+                                    databaseName,
+                                    table.id().schema(),
+                                    "UNKNOWN_DDL",
+                                    table);
+                    dispatcher.dispatchSchemaChangeEvent(
+                            partition,
+                            offsetContext,
+                            table.id(),
+                            (receiver -> {
+                                try {
+                                    receiver.schemaChangeEvent(schemaChangeEvent);
+                                } catch (Exception e) {
+                                    throw new DebeziumException(e);
+                                }
+                            }));
+                }
                 break;
             case LOGICAL_DECODING_MESSAGE:
                 handleLogicalDecodingMessage(buffer, processor);
@@ -285,7 +312,7 @@ public class PgOutputMessageDecoder extends AbstractMessageDecoder {
      * @param buffer The replication stream buffer
      * @param typeRegistry The postgres type registry
      */
-    private void handleRelationMessage(ByteBuffer buffer, TypeRegistry typeRegistry) throws SQLException {
+    private Table handleRelationMessage(ByteBuffer buffer, TypeRegistry typeRegistry) throws SQLException {
         int relationId = buffer.getInt();
         String schemaName = readString(buffer);
         String tableName = readString(buffer);
@@ -361,6 +388,7 @@ public class PgOutputMessageDecoder extends AbstractMessageDecoder {
 
         Table table = resolveRelationFromMetadata(new PgOutputRelationMetaData(relationId, schemaName, tableName, columns, primaryKeyColumns));
         decoderContext.getSchema().applySchemaChangesForTable(relationId, table);
+        return table;
     }
 
     private boolean isColumnInPrimaryKey(String schemaName, String tableName, String columnName, List<String> primaryKeyColumns) {
@@ -648,6 +676,27 @@ public class PgOutputMessageDecoder extends AbstractMessageDecoder {
 
             if (columnMetadata.hasDefaultValue()) {
                 editor.defaultValueExpression(columnMetadata.getDefaultValueExpression());
+            }
+
+            // Check if this column is an enum type and set enum values
+            //
+            // Caveat: The actual list of enum values is currently only used to determine whether
+            // the field is set to a non-null value. If some logic uses these enum values in the
+            // future,
+            // it can be inaccurate - when upstream PostgreSQL uses ALTER TYPE that adds a new
+            // variant
+            // to this enum, the list here won't be updated to keep in sync.
+
+            if (columnMetadata.getPostgresType().getEnumValues() != null) {
+                List<String> enumValues = columnMetadata.getPostgresType().getEnumValues();
+                if (!enumValues.isEmpty()) {
+                    editor.enumValues(enumValues);
+                    LOGGER.trace(
+                            "Found enum values for column '{}' of type '{}': {}",
+                            columnMetadata.getColumnName(),
+                            columnMetadata.getPostgresType().getName(),
+                            enumValues);
+                }
             }
 
             columns.add(editor.create());

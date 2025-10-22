@@ -1244,6 +1244,10 @@ public class PostgresConnectorConfig extends RelationalDatabaseConnectorConfig {
         return getConfig().getBoolean(DROP_SLOT_ON_STOP);
     }
 
+    public boolean includeSchemaChangeRecords() {
+        return getConfig().getBoolean(INCLUDE_SCHEMA_CHANGES);
+    }
+
     protected boolean createFailOverSlot() {
         return getConfig().getBoolean(CREATE_FAIL_OVER_SLOT);
     }
@@ -1422,7 +1426,6 @@ public class PostgresConnectorConfig extends RelationalDatabaseConnectorConfig {
                     LOGICAL_DECODING_MESSAGE_PREFIX_INCLUDE_LIST,
                     LOGICAL_DECODING_MESSAGE_PREFIX_EXCLUDE_LIST,
                     PUBLISH_VIA_PARTITION_ROOT)
-            .excluding(INCLUDE_SCHEMA_CHANGES)
             .create();
 
     /**
